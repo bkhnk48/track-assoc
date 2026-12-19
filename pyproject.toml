@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "track-assoc"
+version = "1.0.0"
+description = "Ground-truth-free cross-view track association for GVHMR results, shared by every fusion method"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy",
+    "scipy",
+]
+
+[project.optional-dependencies]
+# torch reads GVHMR's hmr4d_results_<track>.pt. It is not a hard dependency so that installing this
+# package never replaces the (often CUDA) torch build already present in the environment.
+torch = ["torch"]
+test = ["pytest"]
+
+[project.scripts]
+track-assoc = "track_assoc.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
