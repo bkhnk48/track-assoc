@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import pickle
+import shutil
 import tempfile
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -20,10 +23,14 @@ from track_assoc import (
     get_or_create,
     load,
     load_camera,
+    save,
 )
+from track_assoc.gvhmr import sha256_file
 
 T = 120
 REAL_DATA = Path(os.environ.get("TRACK_ASSOC_TEST_DATA", "E:/research/harmony4d_001_mma5/gvhmr"))
+# GVHMR bundle of the same run as REAL_DATA/cam20/hmr4d_results_p*.pt
+REAL_BUNDLE = Path(os.environ.get("TRACK_ASSOC_TEST_BUNDLE", "E:/research/gvhmr_drive/bundle/gvhmr_results.pkl"))
 
 
 def _person(seed: int):
@@ -160,7 +167,7 @@ def test_explicit_store_dir_and_json_layout():
         assert data["schema"] == "track-association/1"
         assert data["algorithm"]["name"] == "gvhmr-rot-pose-hungarian"
         assert set(data["inputs"]["camB"]) == {"p0", "p1", "p2"}
-        assert all(h.startswith("sha256:") for h in data["inputs"]["camA"].values())
+        assert all(h.startswith("content-sha256:") for h in data["inputs"]["camA"].values())
 
 
 def test_reader_without_gvhmr_files_trusts_the_file():
@@ -176,6 +183,180 @@ def test_reader_without_gvhmr_files_trusts_the_file():
             read = get_or_create({"camA": a, "camB": b})
         assert not read.created and read.match("camA", "camB") == made.match("camA", "camB")
         assert any("camB" in str(w.message) for w in caught)
+
+
+def _to_numpy(x):
+    if isinstance(x, dict):
+        return {k: _to_numpy(v) for k, v in x.items()}
+    return x.numpy() if hasattr(x, "numpy") else x
+
+
+def _bundle_from_pt_dir(pt_dir: Path, out_file: Path, as_torch_zip: bool = False):
+    """A GVHMR bundle {"format", "people"} holding the same per-track entries as the .pt files."""
+    people = {}
+    for f in sorted(pt_dir.glob("hmr4d_results_*.pt")):
+        entry = torch.load(f, map_location="cpu", weights_only=True)
+        people[f.stem[len("hmr4d_results_"):]] = entry if as_torch_zip else _to_numpy(entry)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    bundle = {"format": "gvhmr-test-v1", "people": people, "K_fullimg": np.eye(3, dtype=np.float32)}
+    if as_torch_zip:
+        torch.save(bundle, out_file)
+    else:
+        with open(out_file, "wb") as f:
+            pickle.dump(bundle, f, protocol=4)
+    return out_file
+
+
+def _skip(reason):
+    try:
+        import pytest
+
+        pytest.skip(reason)
+    except ImportError:
+        print(f"  skipped: {reason}")
+        return True
+
+
+def test_bundle_and_pt_files_share_one_association():
+    with tempfile.TemporaryDirectory() as d:
+        a, b = _scene(Path(d))
+        from_pt = get_or_create({"camA": a, "camB": b})
+        # another copy of the same data where camB only has a bundle pkl
+        a2 = Path(d) / "seq2" / "camA"
+        shutil.copytree(a, a2)
+        b2 = _bundle_from_pt_dir(b, Path(d) / "seq2" / "camB" / "gvhmr_results.pkl")
+        assert {t: tr.content_hash for t, tr in load_camera(b2).items()} == from_pt.inputs["camB"]
+        store2 = Path(d) / "seq2" / "track_assoc" / "v1"
+        store2.mkdir(parents=True)
+        shutil.copy(from_pt.path, store2 / from_pt.path.name)
+        read = get_or_create({"camA": a2, "camB": b2.parent})  # folder holding the bundle
+        assert not read.created, "an association made from .pt files must be valid for a bundle of the same run"
+        assert read.to_dict() == from_pt.to_dict()
+        (store2 / from_pt.path.name).unlink()
+        recomputed = get_or_create({"camA": a2, "camB": b2})
+        assert recomputed.created
+        same = ("subjects", "unmatched", "costs", "inputs", "cameras", "algorithm")
+        assert {k: recomputed.to_dict()[k] for k in same} == {k: from_pt.to_dict()[k] for k in same}
+
+
+def test_bundle_file_in_wham_layout_defaults():
+    with tempfile.TemporaryDirectory() as d:
+        a, b = _scene(Path(d))
+        exo = Path(d) / "005_sword3" / "exo"
+        shutil.copytree(a, exo / "camA")
+        pkl = _bundle_from_pt_dir(b, exo / "camB" / "005_sword3_camB_wham" / "wham_005_sword3_camB.pkl")
+        assoc = get_or_create({"camA": exo / "camA", "camB": pkl})
+        assert assoc.path == exo.resolve() / "track_assoc" / "v1" / "camA__camB.json"
+        assert assoc.sequence == "005_sword3"
+        assert assoc.match("camA", "camB") == {"p0": "p1", "p1": "p0"}
+        # the folder of the camera finds the bundle in its *_wham folder too
+        assert get_or_create({"camA": exo / "camA", "camB": exo / "camB"}).to_dict() == assoc.to_dict()
+
+
+def test_torch_zip_bundle():
+    with tempfile.TemporaryDirectory() as d:
+        a, b = _scene(Path(d))
+        zipped = _bundle_from_pt_dir(b, Path(d) / "z" / "camB" / "gvhmr_results.pkl", as_torch_zip=True)
+        assert {t: tr.content_hash for t, tr in load_camera(zipped).items()} == {
+            t: tr.content_hash for t, tr in load_camera(b).items()
+        }
+
+
+def test_bundle_pickle_cannot_run_code():
+    with tempfile.TemporaryDirectory() as d:
+        marker = Path(d) / "pwned"
+        evil = Path(d) / "camB" / "gvhmr_results.pkl"
+        evil.parent.mkdir()
+        payload = f"cbuiltins\nexec\n(Vopen({str(marker)!r}, 'w').close()\ntR.".encode()
+        evil.write_bytes(payload)
+        try:
+            load_camera(evil.parent)
+        except pickle.UnpicklingError as e:
+            assert "builtins.exec" in str(e)
+        else:
+            raise AssertionError("a pickle importing builtins.exec was loaded")
+        assert not marker.exists()
+
+
+def _as_written_by_1_0_0(assoc, pt_dirs):
+    """The same association file as track-assoc 1.0.0 wrote it: sha256 of the .pt files."""
+    old = load(assoc.path)
+    old.inputs = {cam: {t: sha256_file(Path(pt_dirs[cam]) / f"hmr4d_results_{t}.pt") for t in tracks}
+                  for cam, tracks in old.inputs.items()}
+    old.algorithm = dict(old.algorithm, version="1.0.0")
+    save(old, assoc.path)
+    return old
+
+
+def test_file_of_1_0_0_is_checked_then_upgraded():
+    with tempfile.TemporaryDirectory() as d:
+        a, b = _scene(Path(d))
+        made = get_or_create({"camA": a, "camB": b})
+        _as_written_by_1_0_0(made, {"camA": a, "camB": b})
+        read = get_or_create({"camA": a, "camB": b})
+        assert not read.created
+        upgraded = json.loads(made.path.read_text(encoding="utf-8"))
+        assert upgraded["algorithm"]["version"] == "1.1.0"
+        assert upgraded["inputs"] == made.inputs  # content hashes again
+        assert upgraded["subjects"] == made.subjects
+
+
+def test_file_of_1_0_0_with_other_pt_files_is_stale():
+    with tempfile.TemporaryDirectory() as d:
+        a, b = _scene(Path(d))
+        made = get_or_create({"camA": a, "camB": b})
+        old = _as_written_by_1_0_0(made, {"camA": a, "camB": b})
+        old.inputs["camB"]["p2"] = "sha256:" + "0" * 64
+        save(old, made.path)
+        try:
+            get_or_create({"camA": a, "camB": b})
+        except StaleAssociationError as e:
+            assert "p2" in str(e)
+        else:
+            raise AssertionError("a 1.0.0 file with another file hash was reused")
+
+
+def test_file_of_1_0_0_read_from_a_bundle_is_trusted_not_rewritten():
+    with tempfile.TemporaryDirectory() as d:
+        a, b = _scene(Path(d))
+        made = get_or_create({"camA": a, "camB": b})
+        _as_written_by_1_0_0(made, {"camA": a, "camB": b})
+        legacy_bytes = made.path.read_bytes()
+        for f in b.glob("hmr4d_results_*.pt"):
+            f.rename(f.with_suffix(".pt.bak"))
+        _bundle_from_pt_dir_bak(b)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            read = get_or_create({"camA": a, "camB": b})
+        assert not read.created and read.match("camA", "camB") == made.match("camA", "camB")
+        assert any("1.0.0" in str(w.message) for w in caught)
+        assert made.path.read_bytes() == legacy_bytes
+
+
+def _bundle_from_pt_dir_bak(folder: Path):
+    people = {}
+    for f in sorted(folder.glob("hmr4d_results_*.pt.bak")):
+        people[f.name[len("hmr4d_results_"):-len(".pt.bak")]] = _to_numpy(torch.load(f, map_location="cpu", weights_only=True))
+    with open(folder / "gvhmr_results.pkl", "wb") as fh:
+        pickle.dump({"format": "gvhmr-test-v1", "people": people}, fh, protocol=4)
+
+
+def test_harmony4d_bundle_matches_pt_files():
+    if not (REAL_DATA / "cam20").is_dir() or not REAL_BUNDLE.is_file():
+        if _skip(f"no Harmony4D data at {REAL_DATA} or bundle at {REAL_BUNDLE}"):
+            return
+    pt = load_camera(REAL_DATA / "cam20")
+    bundle = load_camera(REAL_BUNDLE)
+    assert list(bundle) == ["p0", "p1"]
+    assert {t: tr.content_hash for t, tr in bundle.items()} == {t: tr.content_hash for t, tr in pt.items()}
+    with tempfile.TemporaryDirectory() as d:
+        seq = Path(d) / "001_mma5"
+        shutil.copytree(REAL_DATA / "cam19", seq / "cam19")
+        (seq / "cam20").mkdir(parents=True)
+        shutil.copy(REAL_BUNDLE, seq / "cam20" / "gvhmr_results.pkl")
+        assoc = get_or_create({"cam19": seq / "cam19", "cam20": seq / "cam20"})
+        assert assoc.match("cam19", "cam20") == {"p0": "p1", "p1": "p0"}
+        assert assoc.sequence == "001_mma5"
 
 
 def test_harmony4d_001_mma5():

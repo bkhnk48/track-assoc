@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "track-assoc"
-version = "1.0.0"
+version = "1.1.0"
 description = "Ground-truth-free cross-view track association for GVHMR results, shared by every fusion method"
 readme = "README.md"
 requires-python = ">=3.9"

@@ -1,4 +1,4 @@
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # Name of the matching algorithm written into every association file.
 ALGORITHM_NAME = "gvhmr-rot-pose-hungarian"

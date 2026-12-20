@@ -1,10 +1,12 @@
 """
-track-assoc pair  <camera dir A> <camera dir B> [--store DIR] [--recompute]
+track-assoc pair  <camera A> <camera B> [--names A B] [--store DIR] [--recompute]
 track-assoc build <root> [--recompute]      every unordered camera pair of every sequence under <root>
 track-assoc show  <association file>
 
-build expects <root>/<sequence>/<camera>/hmr4d_results_<track>.pt (a <root> that is itself a sequence
-folder works too) and writes <root>/<sequence>/track_assoc/v1/<camA>__<camB>.json.
+A camera is a folder of hmr4d_results_<track>.pt files, or a GVHMR bundle pkl (or a folder holding one:
+gvhmr_results.pkl, *_wham/wham_*.pkl). Cameras are named after their folder; --names overrides that.
+build expects <root>/<sequence>/<camera>/ (a <root> that is itself a sequence folder works too) and writes
+<root>/<sequence>/track_assoc/v1/<camA>__<camB>.json.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ import itertools
 import sys
 from pathlib import Path
 
-from .gvhmr import HMR4D_PREFIX, HMR4D_SUFFIX, natural_key
+from .gvhmr import natural_key, resolve_source
 from .store import DEFAULT_STORE_NAME, StaleAssociationError, get_or_create, load
 
 
@@ -25,6 +27,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("pair", help="associate the tracks of two cameras")
     p.add_argument("camera_a")
     p.add_argument("camera_b")
+    p.add_argument("--names", nargs=2, metavar=("A", "B"), default=None, help="camera names (default: folder names)")
     p.add_argument("--store", default=None, help="folder of the association files (default: <parent>/track_assoc)")
     p.add_argument("--recompute", action="store_true", help="recompute a file made from other GVHMR results")
 
@@ -38,7 +41,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "pair":
         a, bb = Path(args.camera_a), Path(args.camera_b)
-        assoc = get_or_create({a.name: a, bb.name: bb}, args.store, on_stale="recompute" if args.recompute else "error")
+        names = args.names or [_camera_name(a), _camera_name(bb)]
+        assoc = get_or_create(
+            {names[0]: a, names[1]: bb}, args.store, on_stale="recompute" if args.recompute else "error"
+        )
         _print(assoc)
         return 0
     if args.command == "show":
@@ -50,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
 def _build(root: Path, recompute: bool) -> int:
     sequences = [root] if _cameras(root) else sorted(d for d in root.iterdir() if d.is_dir() and _cameras(d))
     if not sequences:
-        print(f"No <sequence>/<camera>/{HMR4D_PREFIX}<track>{HMR4D_SUFFIX} under {root}", file=sys.stderr)
+        print(f"No <sequence>/<camera>/ folder with GVHMR results under {root}", file=sys.stderr)
         return 1
     n_created = n_read = n_failed = 0
     for seq in sequences:
@@ -80,8 +86,20 @@ def _build(root: Path, recompute: bool) -> int:
 
 
 def _cameras(folder: Path) -> list[Path]:
-    cams = [d for d in folder.iterdir() if d.is_dir() and any(d.glob(f"{HMR4D_PREFIX}*{HMR4D_SUFFIX}"))]
+    cams = [d for d in folder.iterdir() if d.is_dir() and d.name != "track_assoc" and _has_results(d)]
     return sorted(cams, key=lambda d: natural_key(d.name)) if len(cams) >= 2 else []
+
+
+def _has_results(folder: Path) -> bool:
+    try:
+        resolve_source(folder)
+        return True
+    except (FileNotFoundError, ValueError):
+        return False
+
+
+def _camera_name(path: Path) -> str:
+    return path.name if path.is_dir() else path.parent.name
 
 
 def _print(assoc) -> None:
